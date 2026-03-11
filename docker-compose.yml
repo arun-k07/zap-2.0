@@ -1,0 +1,197 @@
+# AutoCloud — Docker Compose (Development)
+# Start everything: docker compose up --build
+# API docs:         http://localhost:8000/api/docs
+# Frontend:         http://localhost:3000
+# Grafana:          http://localhost:3001  (admin / changeme)
+# Prometheus:       http://localhost:9090
+
+services:
+
+  # ── API Backend ────────────────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: autocloud-api
+    ports:
+      - "8000:8000"
+    environment:
+      PYTHONPATH: /app
+      ENVIRONMENT: development
+      DEBUG: "true"
+      DATABASE_URL: postgresql+asyncpg://ac_user:changeme@postgres:5432/autocloud
+      REDIS_URL: redis://:changeme@redis:6379/0
+      CELERY_BROKER_URL: redis://:changeme@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:changeme@redis:6379/2
+      POLICY_ENGINE_URL: http://opa:8181
+      APP_NAME: AutoCloud
+      JWT_ALGORITHM: HS256
+      JWT_SECRET_KEY: dev-secret-change-in-production
+      MFA_REQUIRED: "false"
+      OTEL_ENABLED: "false"
+      # Allow all hosts in development
+      ALLOWED_HOSTS: '["*"]'
+      # CORS: allow both localhost variants used by Vite dev server
+      CORS_ORIGINS: '["http://localhost:3000","http://127.0.0.1:3000","http://localhost:8000"]'
+      SPLUNK_HEC_URL: ""
+      SPLUNK_HEC_TOKEN: ""
+      # Seed admin credentials (used by startup script)
+      SEED_ADMIN_EMAIL: "admin@autocloud.dev"
+      SEED_ADMIN_PASSWORD: "AutoCloud@2024!"
+      SEED_ADMIN_NAME: "Platform Admin"
+      # GitLab integration (set real values in .env file)
+      GITLAB_URL: "https://gitlab.com"
+      GITLAB_TOKEN: ""
+      GITLAB_DEFAULT_GROUP: "cloudplatform-iac"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      opa:
+        condition: service_started
+    volumes:
+      - ./app:/app/app
+      - ./policies:/app/policies
+      - ./scripts:/app/scripts
+    command: >
+      sh -c "python /app/scripts/seed_db.py &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - autocloud-net
+
+  # ── Frontend ────────────────────────────────────────────────────────────────
+  frontend:
+    image: node:20-alpine
+    container_name: autocloud-ui
+    working_dir: /app
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    command: >
+      sh -c "npm install && npm run dev"
+    environment:
+      # Relative URL — Vite proxy forwards /api/* to http://api:8000
+      VITE_API_URL: /api/v1
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - autocloud-net
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: autocloud-postgres
+    environment:
+      POSTGRES_DB: autocloud
+      POSTGRES_USER: ac_user
+      POSTGRES_PASSWORD: changeme
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ac_user -d autocloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autocloud-net
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: autocloud-redis
+    command: redis-server --requirepass changeme --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "changeme", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autocloud-net
+
+  # ── Celery Worker ───────────────────────────────────────────────────────────
+  celery-worker:
+    build: .
+    container_name: autocloud-celery
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      PYTHONPATH: /app
+      CELERY_BROKER_URL: redis://:changeme@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:changeme@redis:6379/2
+      DATABASE_URL: postgresql+asyncpg://ac_user:changeme@postgres:5432/autocloud
+      ENVIRONMENT: development
+      JWT_ALGORITHM: HS256
+      JWT_SECRET_KEY: dev-secret-change-in-production
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - autocloud-net
+
+  # ── OPA — Policy Engine ─────────────────────────────────────────────────────
+  opa:
+    image: openpolicyagent/opa:0.65.0
+    container_name: autocloud-opa
+    ports:
+      - "8181:8181"
+    command:
+      - run
+      - --server
+      - --log-format=json
+      - --log-level=info
+      - --addr=0.0.0.0:8181
+      - /policies
+    volumes:
+      - ./policies:/policies:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8181/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - autocloud-net
+
+  # ── Prometheus ──────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: autocloud-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - autocloud-net
+
+  # ── Grafana ─────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.0.0
+    container_name: autocloud-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: changeme
+      GF_SECURITY_ADMIN_USER: admin
+    networks:
+      - autocloud-net
+
+volumes:
+  postgres_data:
+  frontend_node_modules:
+
+networks:
+  autocloud-net:
+    driver: bridge

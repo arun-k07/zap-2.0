@@ -1,0 +1,136 @@
+# AutoCloud — Docker Compose (Development)
+# Production: use Kubernetes with Helm charts
+
+services:
+  # ── API Backend ────────────────────────────────────────────────────────────
+  api:
+    build: .
+    container_name: autocloud-api
+    ports:
+      - "8000:8000"
+    environment:
+      PYTHONPATH: /app
+      ENVIRONMENT: development
+      DEBUG: "true"
+      DATABASE_URL: postgresql+asyncpg://ac_user:changeme@postgres:5432/autocloud
+      REDIS_URL: redis://:changeme@redis:6379/0
+      CELERY_BROKER_URL: redis://:changeme@redis:6379/1
+      POLICY_ENGINE_URL: http://opa:8181
+      APP_NAME: AutoCloud
+      JWT_ALGORITHM: HS256
+      JWT_SECRET_KEY: dev-secret-change-in-production
+      MFA_REQUIRED: "false"
+      OTEL_ENABLED: "false"
+      ALLOWED_HOSTS: '["*"]'
+      CORS_ORIGINS: '["http://localhost:3000"]'
+      SPLUNK_HEC_URL: ""
+      SPLUNK_HEC_TOKEN: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      opa:
+        condition: service_started
+    volumes:
+      - ./app:/app/app
+      - ./policies:/app/policies
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ── Frontend ────────────────────────────────────────────────────────────────
+  frontend:
+    image: node:20-alpine
+    container_name: autocloud-ui
+    working_dir: /app
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    environment:
+      VITE_API_URL: http://localhost:8000/api/v1
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: autocloud-postgres
+    environment:
+      POSTGRES_DB: autocloud
+      POSTGRES_USER: ac_user
+      POSTGRES_PASSWORD: changeme
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ac_user -d autocloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: autocloud-redis
+    command: redis-server --requirepass changeme --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+
+  # ── Celery Worker ───────────────────────────────────────────────────────────
+  celery-worker:
+    build: .
+    container_name: autocloud-celery
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      CELERY_BROKER_URL: redis://:changeme@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:changeme@redis:6379/2
+      DATABASE_URL: postgresql+asyncpg://ac_user:changeme@postgres:5432/autocloud
+      ENVIRONMENT: development
+      JWT_ALGORITHM: HS256
+      JWT_SECRET_KEY: dev-secret-change-in-production
+    depends_on:
+      - redis
+      - postgres
+
+  # ── OPA — Policy Engine ─────────────────────────────────────────────────────
+  opa:
+    image: openpolicyagent/opa:0.65.0
+    container_name: autocloud-opa
+    ports:
+      - "8181:8181"
+    command:
+      - run
+      - --server
+      - --log-format=json
+      - --log-level=info
+      - --addr=0.0.0.0:8181
+      - /policies
+    volumes:
+      - ./policies:/policies:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8181/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Prometheus ──────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: autocloud-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  # ── Grafana ─────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.0.0
+    container_name: autocloud-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: changeme
+
+volumes:
+  postgres_data:

@@ -1,0 +1,211 @@
+# AutoCloud CI/CD Pipeline
+# Enterprise guardrails: secrets scan → SAST → policy gate → plan → approval → apply
+
+name: AutoCloud — Infrastructure Pipeline
+
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action: plan | apply | rollback | destroy'
+        required: true
+        default: 'plan'
+        type: choice
+        options: [plan, apply, rollback, destroy]
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'staging'
+        type: choice
+        options: [production, staging, development]
+
+env:
+  TF_VERSION: "1.9.0"
+  OPA_VERSION: "0.65.0"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ── Stage 1: Secrets Detection ─────────────────────────────────────────────
+  secrets-scan:
+    name: "🔐 Secrets Scan"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: TruffleHog — secrets detection
+        uses: trufflesecurity/trufflehog@v3
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: --only-verified
+
+  # ── Stage 2: SAST ─────────────────────────────────────────────────────────
+  sast:
+    name: "🛡️ SAST — Bandit"
+    runs-on: ubuntu-latest
+    needs: secrets-scan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install bandit==1.7.8
+      - run: bandit -r app/ -ll -f json -o bandit-report.json || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bandit-report
+          path: bandit-report.json
+
+  # ── Stage 3: OPA Policy Gate ──────────────────────────────────────────────
+  policy-gate:
+    name: "📋 OPA Policy Gate"
+    runs-on: ubuntu-latest
+    needs: sast
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download OPA
+        run: |
+          curl -sL https://openpolicyagent.org/downloads/v${{ env.OPA_VERSION }}/opa_linux_amd64_static \
+            -o /usr/local/bin/opa && chmod +x /usr/local/bin/opa
+      - name: Evaluate policies
+        run: |
+          opa eval \
+            --data policies/ \
+            --input ci/pipeline-input.json \
+            --format pretty \
+            "data.autocloud.terraform.allow" \
+            | grep -q "true" || (echo "POLICY GATE FAILED" && exit 1)
+
+  # ── Stage 4: Terraform Validate & Security Scan ───────────────────────────
+  terraform-validate:
+    name: "🏗️ Terraform Validate + Checkov"
+    runs-on: ubuntu-latest
+    needs: policy-gate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Terraform Init
+        run: terraform init -backend=false
+        working-directory: ./terraform_output
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: ./terraform_output
+      - name: Checkov — IaC security scan
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: terraform_output/
+          framework: terraform
+          soft_fail: false
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+
+  # ── Stage 5: Terraform Plan ───────────────────────────────────────────────
+  terraform-plan:
+    name: "📐 Terraform Plan"
+    runs-on: ubuntu-latest
+    needs: terraform-validate
+    environment:
+      name: ${{ github.event.inputs.environment || 'staging' }}
+    outputs:
+      plan_exit_code: ${{ steps.plan.outputs.exitcode }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Configure AWS credentials (via OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -detailed-exitcode \
+            -out=tfplan \
+            -var-file="environments/${{ github.event.inputs.environment || 'staging' }}.tfvars"
+        working-directory: ./terraform_output
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: terraform_output/tfplan
+          retention-days: 7
+
+  # ── Stage 6: Production Approval Gate ────────────────────────────────────
+  approval:
+    name: "✅ Production Approval"
+    runs-on: ubuntu-latest
+    needs: terraform-plan
+    if: github.event.inputs.environment == 'production' || github.ref == 'refs/heads/main'
+    environment:
+      name: production-approval  # Configured with required reviewers in GitHub
+    steps:
+      - name: Await approval
+        run: echo "Approval granted — proceeding with ${{ github.event.inputs.action || 'apply' }}"
+
+  # ── Stage 7: Terraform Apply ──────────────────────────────────────────────
+  terraform-apply:
+    name: "🚀 Terraform Apply"
+    runs-on: ubuntu-latest
+    needs: [terraform-plan, approval]
+    if: |
+      always() &&
+      needs.terraform-plan.result == 'success' &&
+      (needs.approval.result == 'success' || needs.approval.result == 'skipped')
+    environment:
+      name: ${{ github.event.inputs.environment || 'staging' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan
+          path: terraform_output/
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Terraform Apply
+        run: terraform apply -auto-approve tfplan
+        working-directory: ./terraform_output
+      - name: Notify AutoCloud API
+        run: |
+          curl -s -X POST "${{ secrets.AUTOCLOUD_API_URL }}/api/v1/pipelines/notify" \
+            -H "Authorization: Bearer ${{ secrets.AUTOCLOUD_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{"pipeline_run_id": "${{ github.run_id }}", "status": "success"}'
+
+  # ── Stage 8: Post-Deploy Compliance Check ────────────────────────────────
+  post-deploy-compliance:
+    name: "🔍 Post-Deploy Compliance"
+    runs-on: ubuntu-latest
+    needs: terraform-apply
+    if: always() && needs.terraform-apply.result == 'success'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Checkov on live state
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: terraform_output/
+          framework: terraform_plan
+          soft_fail: true
+      - name: Update compliance score in AutoCloud
+        run: |
+          curl -s -X POST "${{ secrets.AUTOCLOUD_API_URL }}/api/v1/compliance/scan" \
+            -H "Authorization: Bearer ${{ secrets.AUTOCLOUD_API_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d '{"trigger": "pipeline", "run_id": "${{ github.run_id }}"}'
